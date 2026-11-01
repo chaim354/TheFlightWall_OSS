@@ -2,8 +2,9 @@ import { decideTracked, type TrackedDecision } from './lifecycle';
 import type { TrackedEntry } from './types';
 import type { TrackedStorage } from './store';
 import type { HexMatch } from './findHex';
-import type { ResolveResult, RouteWant } from './resolve';
+import type { ActualsResult, ResolveResult, RouteWant } from './resolve';
 import type { PositionResult } from './opensky';
+import { haversineKm } from '../geo';
 
 /**
  * Ceiling on AeroDataBox resolutions per day for this feature.
@@ -13,8 +14,28 @@ import type { PositionResult } from './opensky';
  * where every entry resolves the same day, and a lower ceiling would deadlock
  * the cap against itself. It still leaves roughly 14 calls/day of the measured
  * spare untouched.
+ *
+ * The one call made on LANDING (see the 'actuals' action) counts against the
+ * same ceiling but is not part of that arithmetic, deliberately: it is the
+ * least important of the three, and once the count is reached it is simply
+ * skipped and the arrived card falls back to the on-ground observation.
+ * Raising the ceiling to fit it would spend the spare above.
  */
 export const DAILY_RESOLVE_CEILING = 50;
+
+/**
+ * How close to the ORIGIN an on-ground report reads as "has not left yet"
+ * rather than "has landed".
+ *
+ * An entry goes airborne on the clock, at scheduled departure, so a flight
+ * that pushes back late is polled while it is still taxiing -- and OpenSky
+ * reports a taxiing aircraft on the ground. Taking that as a landing ended
+ * the tracking before the flight began, and with an arrived card it would put
+ * "Arr:" on the wall for an aircraft still at its gate. 15km is a big airport
+ * and its runways with room to spare, and nowhere near any other airport a
+ * flight could actually land at.
+ */
+const ORIGIN_GROUND_KM = 15;
 
 /**
  * How often any ONE airborne entry may be polled.
@@ -81,6 +102,12 @@ export interface TrackedDeps {
    * not attempted and the entry follows the no-hex path as before.
    */
   findHex?(entry: TrackedEntry, nowMs: number): Promise<HexMatch | null>;
+  /**
+   * What actually happened on a flight that has just landed -- one AeroDataBox
+   * call, metered like resolve. Optional for the same reason findHex is;
+   * absent means the arrived card goes out with the on-ground observation.
+   */
+  actuals?(entry: TrackedEntry): Promise<ActualsResult>;
 }
 
 /**
@@ -333,12 +360,21 @@ export async function runTrackedTick(
       updated = { ...updated, lastPollAtMs: nowMs };
       if (p.ok && p.position) {
         // Re-run the machine with the observation, so an early arrival lands
-        // the flight now instead of burning credits until schedule+grace.
-        const withObs = decideTracked(updated, nowMs, p.position.onGround);
+        // the flight now instead of burning credits until schedule+grace. On
+        // the ground at the origin is no observation at all: see
+        // ORIGIN_GROUND_KM.
+        const atOrigin =
+          p.position.onGround &&
+          updated.orig !== null &&
+          haversineKm(p.position.lat, p.position.lon, updated.orig.lat, updated.orig.lon) <= ORIGIN_GROUND_KM;
+        const onGround = atOrigin ? null : p.position.onGround;
+        const withObs = decideTracked(updated, nowMs, onGround);
+        const sawLanding = withObs.state === 'landed' && updated.state !== 'landed' && onGround === true;
         updated = {
           ...updated,
           state: withObs.state,
           stateAtMs: withObs.state === updated.state ? updated.stateAtMs : nowMs,
+          landedObsMs: sawLanding ? nowMs : updated.landedObsMs ?? null,
           lastLat: p.position.lat,
           lastLon: p.position.lon,
           lastPosAtMs: nowMs,
@@ -355,6 +391,44 @@ export async function runTrackedTick(
       }
       // p.position === null is the ocean gap: leave the entry airborne and let
       // the serving layer dead-reckon. Not an error, and not a landing.
+    }
+
+    // A flight that landed in this pass asks for its actual times in this
+    // same pass, the way a resolve chains into the first poll, so the arrived
+    // card is written once with them rather than changing a minute later.
+    if (updated.state === 'landed') d = decideTracked(updated, nowMs);
+
+    if (d.action === 'actuals') {
+      changed = true;
+      updated = { ...updated, actualsTried: true };
+      if (!deps.actuals) {
+        // Nothing to ask; the card goes out with the observation.
+      } else if (resolvesUsed >= DAILY_RESOLVE_CEILING) {
+        console.error(
+          `tracked: daily resolve ceiling (${DAILY_RESOLVE_CEILING}) reached; ${e.number} ${e.date} lands without actual times`,
+        );
+      } else {
+        resolvesUsed++;
+        let r: ActualsResult | null = null;
+        try {
+          r = await deps.actuals(updated);
+        } catch (err) {
+          console.error(
+            `tracked: actual times failed for ${e.number} ${e.date}:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+        if (r?.ok) {
+          updated = {
+            ...updated,
+            actDepEpoch: r.actuals.depEpoch,
+            actArrEpoch: r.actuals.arrEpoch,
+            arrUtcOffsetMin: r.actuals.arrUtcOffsetMin ?? updated.arrUtcOffsetMin ?? null,
+          };
+        } else if (r) {
+          console.error(`tracked: no actual times for ${e.number} ${e.date}: ${r.reason}`);
+        }
+      }
     }
 
     next.push(updated);

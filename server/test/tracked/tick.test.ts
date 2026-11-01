@@ -461,3 +461,91 @@ describe('reconcile', () => {
     expect(box.current[0]!.state).toBe('resolved');
   });
 });
+
+describe('runTrackedTick: landing', () => {
+  // `resolved` above: JFK-LHR, 18:00Z to 01:00Z (+1).
+  const onGroundAt = (lat: number, lon: number) => vi.fn().mockResolvedValue({
+    ok: true, position: { lat, lon, altitudeFt: 0, headingDeg: 270, onGround: true, seenAtEpoch: 1 },
+  });
+  const actualsOk = {
+    ok: true as const,
+    actuals: { depEpoch: resolved.schedDepEpoch + 600, arrEpoch: resolved.schedArrEpoch - 1020, arrUtcOffsetMin: 60 },
+  };
+
+  it('asks for the actual times in the same pass that lands the flight, and records the sighting', async () => {
+    const store = memStore([entry({ state: 'airborne', reresolved: true, ...resolved })]);
+    const actualsFn = vi.fn().mockResolvedValue(actualsOk);
+    const now = DAY_START + 25 * 3600_000;
+    await runTrackedTick(store, now, {
+      resolve: vi.fn(), position: onGroundAt(51.47, -0.45), resolvesUsedToday: 0, actuals: actualsFn,
+    });
+    const e = store.current[0]!;
+    expect(e.state).toBe('landed');
+    expect(e.landedObsMs).toBe(now);
+    expect(actualsFn).toHaveBeenCalledTimes(1);
+    expect(e.actualsTried).toBe(true);
+    expect(e.actDepEpoch).toBe(actualsOk.actuals.depEpoch);
+    expect(e.actArrEpoch).toBe(actualsOk.actuals.arrEpoch);
+    expect(e.arrUtcOffsetMin).toBe(60);
+
+    // And never again, whatever came back.
+    actualsFn.mockClear();
+    await runTrackedTick(store, now + 60_000, {
+      resolve: vi.fn(), position: vi.fn(), resolvesUsedToday: 0, actuals: actualsFn,
+    });
+    expect(actualsFn).not.toHaveBeenCalled();
+  });
+
+  it('asks for a flight that landed on the clock too, without claiming it was seen', async () => {
+    const store = memStore([entry({ state: 'airborne', reresolved: true, ...resolved })]);
+    const actualsFn = vi.fn().mockResolvedValue(actualsOk);
+    // Past scheduled arrival plus the 30 minute grace, with nothing observed.
+    await runTrackedTick(store, DAY_START + 25.5 * 3600_000, {
+      resolve: vi.fn(), position: vi.fn().mockResolvedValue({ ok: true, position: null }),
+      resolvesUsedToday: 0, actuals: actualsFn,
+    });
+    const e = store.current[0]!;
+    expect(e.state).toBe('landed');
+    expect(e.landedObsMs ?? null).toBeNull();
+    expect(actualsFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('REGRESSION: on the ground at the ORIGIN is a late departure, not a landing', async () => {
+    // Airborne on the clock at 18:00Z, but still taxiing out of JFK. This used
+    // to land the entry, ending the tracking before the flight began -- and
+    // with arrived cards it would put "Arr:" on the wall for a parked aircraft.
+    const store = memStore([entry({ state: 'airborne', reresolved: true, ...resolved })]);
+    const actualsFn = vi.fn();
+    await runTrackedTick(store, DAY_START + 18.25 * 3600_000, {
+      resolve: vi.fn(), position: onGroundAt(40.645, -73.785), resolvesUsedToday: 0, actuals: actualsFn,
+    });
+    expect(store.current[0]!.state).toBe('airborne');
+    expect(actualsFn).not.toHaveBeenCalled();
+  });
+
+  it('skips the call past the daily ceiling, and does not try again', async () => {
+    const store = memStore([entry({ state: 'airborne', reresolved: true, ...resolved })]);
+    const actualsFn = vi.fn();
+    await runTrackedTick(store, DAY_START + 25 * 3600_000, {
+      resolve: vi.fn(), position: onGroundAt(51.47, -0.45),
+      resolvesUsedToday: DAILY_RESOLVE_CEILING, actuals: actualsFn,
+    });
+    expect(actualsFn).not.toHaveBeenCalled();
+    expect(store.current[0]!.state).toBe('landed');
+    expect(store.current[0]!.actualsTried).toBe(true);
+  });
+
+  it('survives the call throwing, keeping the sighting', async () => {
+    const store = memStore([entry({ state: 'airborne', reresolved: true, ...resolved })]);
+    const now = DAY_START + 25 * 3600_000;
+    await runTrackedTick(store, now, {
+      resolve: vi.fn(), position: onGroundAt(51.47, -0.45), resolvesUsedToday: 0,
+      actuals: vi.fn().mockRejectedValue(new Error('socket hang up')),
+    });
+    const e = store.current[0]!;
+    expect(e.state).toBe('landed');
+    expect(e.landedObsMs).toBe(now);
+    expect(e.actualsTried).toBe(true);
+    expect(e.actArrEpoch ?? null).toBeNull();
+  });
+});

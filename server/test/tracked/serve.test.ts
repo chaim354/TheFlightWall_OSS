@@ -365,3 +365,81 @@ describe('trackedCards: the three-view fields', () => {
     }
   });
 });
+
+describe('trackedCards: arrived', () => {
+  // BA181 JFK-LHR, scheduled 18:00Z-01:00Z. Landed 25 min late; LHR is UTC+1
+  // in September, so touchdown at 01:25Z reads 2:25am.
+  const landedAt = arr + 25 * 60_000;
+  const landed = (over: Partial<TrackedEntry> = {}) => airborne({
+    state: 'landed', stateAtMs: landedAt + 3 * 60_000,
+    landedObsMs: landedAt + 3 * 60_000, lastLat: 51.47, lastLon: -0.45, lastPosAtMs: landedAt + 3 * 60_000,
+    actDepEpoch: dep / 1000 + 20 * 60, actArrEpoch: landedAt / 1000, arrUtcOffsetMin: 60,
+    ...over,
+  });
+  const card = (e: TrackedEntry, now = landedAt + 5 * 60_000) => trackedCards([e], now, CENTER)[0];
+
+  it('says when it landed, how long it took, how far, and against the timetable', () => {
+    const c = card(landed())!;
+    expect(c.arrived).toBe(true);
+    expect(c.arr_at).toBe('2:25am');
+    expect(c.dur_text).toBe('7h05m'); // 18:20Z wheels up to 01:25Z down
+    expect(c.trip_mi).toBe(3442); // great circle between this file's JFK and LHR
+    expect(c.delay_min).toBe(25);
+    expect(c.delay_text).toBe('+25m');
+    expect(c.flt).toBe('BA181');
+    expect(c.from).toBe('JFK');
+    expect(c.to).toBe('LHR');
+    expect(c.pin).toBe(true);
+  });
+
+  it('carries nothing of the in-flight views, and no bar', () => {
+    const c = card(landed())!;
+    expect(c.prog).toBeNull();
+    expect(c.eta_text).toBeNull();
+    expect(c.alt).toBeNull();
+    expect(c.flown_mi).toBeNull();
+    expect(c.dep_text).toBeNull();
+    expect(c.over).toBeNull();
+  });
+
+  it('is negative and early when it beat the timetable', () => {
+    const c = card(landed({ actArrEpoch: arr / 1000 - 17 * 60 }))!;
+    expect(c.delay_min).toBe(-17);
+    expect(c.delay_text).toBe('-17m');
+  });
+
+  it('falls back to the poll that saw it on the ground', () => {
+    const c = card(landed({ actArrEpoch: null, actDepEpoch: null }))!;
+    expect(c.arr_at).toBe('2:28am');
+    expect(c.delay_min).toBe(28);
+  });
+
+  it('leaves the duration out without an actual departure, rather than using the timetable', () => {
+    const c = card(landed({ actDepEpoch: null }))!;
+    expect(c.dur_text).toBeNull();
+    expect(c.arr_at).toBe('2:25am');
+  });
+
+  it('shows no card for a flight that landed on the clock with no arrival time at all', () => {
+    expect(card(landed({ actArrEpoch: null, landedObsMs: null }))).toBeUndefined();
+  });
+
+  it('stays up for 30 minutes from when the server learned it had landed, then goes', () => {
+    const e = landed();
+    expect(card(e, e.stateAtMs + 30 * 60_000 - 1)).toBeDefined();
+    expect(card(e, e.stateAtMs + 30 * 60_000)).toBeUndefined();
+  });
+
+  it('is measured from where it was seen on the ground', () => {
+    // CENTER is JFK; the aircraft is at LHR.
+    expect(card(landed())!.dst).toBeGreaterThan(2900);
+  });
+
+  it('an in-flight card says it has not arrived', () => {
+    const now = dep + 3600_000;
+    const c = trackedCards([airborne({ lastLat: 52.1, lastLon: -30.5, lastPosAtMs: now })], now, CENTER)[0]!;
+    expect(c.arrived).toBe(false);
+    expect(c.arr_at).toBeNull();
+    expect(c.delay_text).toBeNull();
+  });
+});

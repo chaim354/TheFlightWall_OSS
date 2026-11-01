@@ -6,6 +6,13 @@ const RERESOLVE_LEAD_MS = 60 * 60_000;
 const ARRIVAL_GRACE_MS = 30 * 60_000;
 /** Terminal-state expiry timers. */
 export const EXPIRE_AFTER_LANDED_MS = 2 * 60 * 60_000;
+/**
+ * How long a landed flight stays on the wall as its arrived card, from the
+ * moment the server learned it was down -- not from the runway time, so the
+ * card gets its full half hour even when the landing was noticed late. Well
+ * inside EXPIRE_AFTER_LANDED_MS, which still decides when the entry goes.
+ */
+export const ARRIVED_HOLD_MS = 30 * 60_000;
 export const EXPIRE_AFTER_UNRESOLVED_MS = 24 * 60 * 60_000;
 /**
  * Absolute cap on how long an entry may stay airborne when we have a departure
@@ -98,8 +105,13 @@ export function decideTracked(
   if (e.state === 'expired') return { state: 'expired', action: 'drop' };
 
   if (e.state === 'landed') {
-    return nowMs - e.stateAtMs >= EXPIRE_AFTER_LANDED_MS
-      ? { state: 'expired', action: 'drop' }
+    if (nowMs - e.stateAtMs >= EXPIRE_AFTER_LANDED_MS) return { state: 'expired', action: 'drop' };
+    // One provider call for what actually happened, and only while the
+    // arrived card is up to show it -- after the hold there is no one to tell.
+    // Asked once whatever the answer: a leg the provider has no runway time
+    // for will not grow one on a retry soon enough to matter.
+    return !e.actualsTried && nowMs - e.stateAtMs < ARRIVED_HOLD_MS
+      ? { state: 'landed', action: 'actuals' }
       : { state: 'landed', action: 'none' };
   }
 

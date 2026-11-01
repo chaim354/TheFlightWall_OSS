@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { decideTracked, startOfUtcDay } from '../../src/tracked/lifecycle';
+import { ARRIVED_HOLD_MS, decideTracked, startOfUtcDay } from '../../src/tracked/lifecycle';
 import type { TrackedEntry } from '../../src/tracked/types';
 
 const HOUR = 3600_000;
@@ -307,5 +307,25 @@ describe('hexless past departure: sweep live ADS-B before giving up', () => {
       state: 'airborne',
       action: 'poll',
     });
+  });
+});
+
+describe('decideTracked - a landed flight asks for its actual times', () => {
+  const DAY_START = Date.UTC(2026, 8, 14);
+
+  it('asks once, while the arrived card is up', () => {
+    const e = entry({ state: 'landed', stateAtMs: DAY_START });
+    expect(decideTracked(e, DAY_START)).toEqual({ state: 'landed', action: 'actuals' });
+    expect(decideTracked(e, DAY_START + ARRIVED_HOLD_MS - 1)).toEqual({ state: 'landed', action: 'actuals' });
+  });
+
+  it('does not ask again once it has asked', () => {
+    const e = entry({ state: 'landed', stateAtMs: DAY_START, actualsTried: true });
+    expect(decideTracked(e, DAY_START)).toEqual({ state: 'landed', action: 'none' });
+  });
+
+  it('does not ask after the hold, when there is no card to show them on', () => {
+    const e = entry({ state: 'landed', stateAtMs: DAY_START });
+    expect(decideTracked(e, DAY_START + ARRIVED_HOLD_MS)).toEqual({ state: 'landed', action: 'none' });
   });
 });

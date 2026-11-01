@@ -7,8 +7,9 @@ import { airlineName } from '../airlines';
 // Atlantic (Z0) and easyJet (U2) among them, leaving their pinned cards with
 // no airline name at all while the curated table had one. See carrierCode.ts.
 import { carrierIataOf } from '../carrierCode';
-import { formatEta, formatSpan } from '../eta';
+import { formatClock12, formatDelay, formatEta, formatHm, formatSpan } from '../eta';
 import type { PlaceLookup } from '../places';
+import { ARRIVED_HOLD_MS } from './lifecycle';
 import type { TrackedEntry } from './types';
 
 /**
@@ -127,8 +128,124 @@ export interface TrackedCard {
   over: string | null;
   over_rgn: string | null;
   over_near: boolean;
+  /**
+   * An ARRIVED card: the flight is down, and for ARRIVED_HOLD_MS after the
+   * server learned so it stays on the wall as one view of what happened, in a
+   * green border, in place of the three in-flight views. False on every
+   * in-flight card, and the five fields below are null there.
+   */
+  arrived: boolean;
+  /** Wheels up to wheels down, "5h48m". Null without an actual departure. */
+  dur_text: string | null;
+  /** Origin airport to destination airport, statute miles, great circle. */
+  trip_mi: number | null;
+  /** Touchdown in the DESTINATION's local time, "4:52pm". */
+  arr_at: string | null;
+  /** Minutes against the scheduled arrival, positive late. The device reads
+   * the sign for the colour: red late, white early or on time. */
+  delay_min: number | null;
+  /** The same, said: "+30m", "-17m", "On time". See formatDelay. */
+  delay_text: string | null;
   pin: true;
   pos_src: 'live' | 'estimated';
+}
+
+/** The fields of a pinned card that are about WHICH flight, not where it is. */
+function identity(e: TrackedEntry) {
+  const prefix = carrierIataOf(e.number);
+  return {
+    // The ICAO callsign when we have one, so this card carries the same KIND
+    // of value an area card does and the device's own operator parse (and so
+    // the logo tile) works on it unchanged. Falls back to the IATA number for
+    // an entry resolved before the field existed -- that is exactly the
+    // logo-less card this fixes, not a regression.
+    cs: e.callsign ?? e.number,
+    flt: e.number,
+    al: prefix ? airlineName(prefix) : null,
+    reg: e.reg,
+    // The ICAO type code when hexdb had one, so a pinned card names the
+    // aircraft exactly as an area card does ("B752", not "Boeing 757-200").
+    // AeroDataBox's model name is the fallback -- it is what shipped before,
+    // and a long one truncating mid-designation is still better than blank.
+    ac: e.aircraftType ?? e.aircraftModel,
+    from: e.origIata,
+    to: e.destIata,
+  };
+}
+
+/** The arrived-card fields, all null: what every in-flight card carries. */
+const NOT_ARRIVED = {
+  arrived: false,
+  dur_text: null,
+  trip_mi: null,
+  arr_at: null,
+  delay_min: null,
+  delay_text: null,
+} as const;
+
+/**
+ * The card for a flight that is down, or null once its hold is over -- and
+ * null when there is no arrival time to put on it.
+ *
+ * The arrival is the provider's runway time, else the poll that saw the
+ * aircraft on the ground (within one poll interval of touchdown). An entry
+ * that landed on the CLOCK, with neither, has nothing true to say about when
+ * it arrived; it leaves the wall as it always did rather than showing the
+ * scheduled time dressed up as an actual one. The same rule leaves out the
+ * duration when there is no actual departure: the timetable's would be off by
+ * exactly the delay this card exists to show.
+ */
+function arrivedCard(e: TrackedEntry, nowMs: number, center: { lat: number; lon: number }): TrackedCard | null {
+  if (nowMs - e.stateAtMs >= ARRIVED_HOLD_MS) return null;
+
+  const obsSec = e.landedObsMs != null ? Math.floor(e.landedObsMs / 1000) : null;
+  const rawArr = e.actArrEpoch ?? obsSec;
+  if (rawArr == null) return null;
+  // To the minute, so "4:52pm" and the delay beside it are the same minute.
+  const arrSec = Math.floor(rawArr / 60) * 60;
+
+  // Where it is now: where it was seen on the ground, else where it was going.
+  const seen = e.landedObsMs != null && e.lastLat !== null && e.lastLon !== null
+    ? { lat: e.lastLat, lon: e.lastLon }
+    : null;
+  const at = seen ?? e.dest;
+  if (!at) return null;
+
+  const depSec = e.actDepEpoch != null ? Math.floor(e.actDepEpoch / 60) * 60 : null;
+  const delayMin = e.schedArrEpoch !== null ? Math.round((arrSec - e.schedArrEpoch) / 60) : null;
+  const offset = e.arrUtcOffsetMin ?? null;
+
+  return {
+    ...identity(e),
+    alt: null,
+    spd: null,
+    hdg: null,
+    vs: null,
+    dst: Math.round((haversineKm(center.lat, center.lon, at.lat, at.lon) / KM_PER_NM) * 10) / 10,
+    brg: Math.round(bearingDeg(center.lat, center.lon, at.lat, at.lon)),
+    eta_min: null,
+    eta_text: null,
+    eta_src: null,
+    // No bar: the border is the arrived card's marker, and a full bar on the
+    // bottom row would be drawn over by it.
+    prog: null,
+    flown_mi: null,
+    dep_text: null,
+    arr_text: null,
+    over: null,
+    over_rgn: null,
+    over_near: false,
+    arrived: true,
+    dur_text: depSec !== null ? formatHm((arrSec - depSec) / 60) : null,
+    trip_mi: e.orig !== null && e.dest !== null
+      ? Math.round(haversineKm(e.orig.lat, e.orig.lon, e.dest.lat, e.dest.lon) / KM_PER_MI)
+      : null,
+    arr_at: offset !== null ? formatClock12(arrSec, offset) : null,
+    delay_min: delayMin,
+    delay_text: formatDelay(delayMin),
+    pin: true,
+    pos_src: 'live',
+  };
 }
 
 /** Statute mile, km. The panel's speed is in mph, so its distance is in miles. */
@@ -158,7 +275,8 @@ function progressPct(depEpoch: number | null, arrEpoch: number | null, nowMs: nu
 }
 
 /**
- * Cards for the flights currently in the air, pinned.
+ * Cards for the flights currently in the air, pinned -- and, for
+ * ARRIVED_HOLD_MS after landing, the arrived card that replaces each one.
  *
  * `pos_src` is the load-bearing field. A dead-reckoned position is a schedule
  * projection, not an observation, and serving it indistinguishably from a fix
@@ -184,6 +302,11 @@ export function trackedCards(
   const cards: TrackedCard[] = [];
 
   for (const e of entries) {
+    if (e.state === 'landed') {
+      const card = arrivedCard(e, nowMs, center);
+      if (card) cards.push(card);
+      continue;
+    }
     if (e.state !== 'airborne') continue;
 
     const fresh =
@@ -254,8 +377,6 @@ export function trackedCards(
     // sitting on one five-minute value across several refreshes.
     const etaText = formatEta(nmToDest, etaMinRaw, true);
 
-    const prefix = carrierIataOf(e.number);
-
     const flownMi = e.orig !== null
       ? Math.round(haversineKm(e.orig.lat, e.orig.lon, lat, lon) / KM_PER_MI)
       : null;
@@ -266,22 +387,7 @@ export function trackedCards(
     const place = placeAt ? placeAt(lat, lon) : null;
 
     cards.push({
-      // The ICAO callsign when we have one, so this card carries the same KIND
-      // of value an area card does and the device's own operator parse (and so
-      // the logo tile) works on it unchanged. Falls back to the IATA number for
-      // an entry resolved before the field existed -- that is exactly the
-      // logo-less card this fixes, not a regression.
-      cs: e.callsign ?? e.number,
-      flt: e.number,
-      al: prefix ? airlineName(prefix) : null,
-      reg: e.reg,
-      // The ICAO type code when hexdb had one, so a pinned card names the
-      // aircraft exactly as an area card does ("B752", not "Boeing 757-200").
-      // AeroDataBox's model name is the fallback -- it is what shipped before,
-      // and a long one truncating mid-designation is still better than blank.
-      ac: e.aircraftType ?? e.aircraftModel,
-      from: e.origIata,
-      to: e.destIata,
+      ...identity(e),
       alt: e.lastAltFt,
       spd: e.lastGroundspeedKt,
       hdg: e.lastHeadingDeg,
@@ -299,6 +405,7 @@ export function trackedCards(
       over: place ? place.name : null,
       over_rgn: place ? place.region : null,
       over_near: place ? place.near : false,
+      ...NOT_ARRIVED,
       pin: true,
       pos_src: src,
     });

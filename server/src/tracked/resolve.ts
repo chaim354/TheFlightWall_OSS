@@ -1,4 +1,4 @@
-import type { LatLon, ResolvedFlight } from './types';
+import type { FlightActuals, LatLon, ResolvedFlight } from './types';
 import { fetchIcaoTypeCode } from './aircraftType';
 
 const API_HOST = 'aerodatabox.p.rapidapi.com';
@@ -65,6 +65,28 @@ const localDateOf = (localTime: unknown): string | null => {
 };
 
 /**
+ * The UTC offset, in minutes, that AeroDataBox's local timestamp carries --
+ * "2026-08-24 15:20-04:00" -> -240, "2026-08-24 12:30+01:00" -> 60. Null when
+ * the string has no offset to read.
+ *
+ * Same reasoning as localDateOf: the payload states the airport's offset on
+ * that date, so reading it is both cheaper and more correct than shipping a
+ * timezone database to work it out again.
+ */
+export const utcOffsetMinOf = (localTime: unknown): number | null => {
+  const s = str(localTime);
+  if (!s) return null;
+  const m = /([+-])(\d{2}):?(\d{2})$/.exec(s);
+  if (!m) return /Z$/.test(s) ? 0 : null;
+  const mins = Number(m[2]) * 60 + Number(m[3]);
+  return m[1] === '-' ? -mins : mins;
+};
+
+/** One end of a leg's time, by kind -- "scheduledTime", "runwayTime", ... */
+const timeOf = (end: Record<string, unknown>, kind: string) =>
+  (end[kind] as { utc?: unknown; local?: unknown } | undefined) ?? undefined;
+
+/**
  * AeroDataBox itself spells it "Canceled" (single-l); tolerate "Cancelled"
  * too since that is the more common spelling and a payload variant is cheap
  * to guard against.
@@ -124,6 +146,7 @@ function toResolvedFlight(row: Record<string, unknown>): ResolvedFlight {
     dest: coord(arrAirport),
     schedDepEpoch: epoch((dep.scheduledTime as { utc?: unknown } | undefined)?.utc),
     schedArrEpoch: epoch((arr.scheduledTime as { utc?: unknown } | undefined)?.utc),
+    arrUtcOffsetMin: utcOffsetMinOf(timeOf(arr, 'scheduledTime')?.local),
   };
 }
 
@@ -311,27 +334,9 @@ export async function resolveFlight(
   nowMs: number,
   want?: RouteWant,
 ): Promise<ResolveResult> {
-  const url = `${BASE}/flights/number/${encodeURIComponent(number)}/${encodeURIComponent(date)}`;
-  let res: Response;
-  try {
-    res = await fetch(url, { headers: { 'x-rapidapi-key': apiKey, 'x-rapidapi-host': API_HOST } });
-  } catch (e) {
-    return { ok: false, retryable: true, reason: e instanceof Error ? e.message : String(e) };
-  }
-
-  if (res.status === 404) {
-    return { ok: false, retryable: false, reason: `not operating ${date}` };
-  }
-  if (!res.ok) {
-    return { ok: false, retryable: true, reason: `HTTP ${res.status}` };
-  }
-
-  let payload: unknown;
-  try {
-    payload = await res.json();
-  } catch {
-    return { ok: false, retryable: false, reason: 'unparseable response' };
-  }
+  const got = await fetchByNumber(number, date, apiKey);
+  if (!got.ok) return got;
+  const payload = got.payload;
 
   const flight = parseByNumber(payload, date, nowMs, want);
   if (!flight) {
@@ -365,4 +370,86 @@ export async function resolveFlight(
   // become unresolvable because a cosmetic lookup was down.
   const aircraftType = flight.icao24 ? await fetchIcaoTypeCode(flight.icao24) : null;
   return { ok: true, flight: { ...flight, aircraftType } };
+}
+
+type ByNumberResult =
+  | { ok: true; payload: unknown }
+  | { ok: false; retryable: boolean; reason: string };
+
+/** The by-number call itself, shared by resolveFlight and fetchActuals. */
+async function fetchByNumber(number: string, date: string, apiKey: string): Promise<ByNumberResult> {
+  const url = `${BASE}/flights/number/${encodeURIComponent(number)}/${encodeURIComponent(date)}`;
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { 'x-rapidapi-key': apiKey, 'x-rapidapi-host': API_HOST } });
+  } catch (e) {
+    return { ok: false, retryable: true, reason: e instanceof Error ? e.message : String(e) };
+  }
+
+  if (res.status === 404) {
+    return { ok: false, retryable: false, reason: `not operating ${date}` };
+  }
+  if (!res.ok) {
+    return { ok: false, retryable: true, reason: `HTTP ${res.status}` };
+  }
+
+  try {
+    return { ok: true, payload: await res.json() };
+  } catch {
+    return { ok: false, retryable: false, reason: 'unparseable response' };
+  }
+}
+
+/**
+ * What actually happened on the leg an entry followed, from a by-number
+ * payload fetched after it landed -- or null when that leg is not in it.
+ *
+ * The leg is found by ROUTE and then by scheduled departure, never by clock:
+ * parseByNumber's "in the air now, else next to depart" is exactly wrong once
+ * the flight is down, and would hand back the next leg of a rotation.
+ *
+ * RUNWAY times, wheels up to wheels down, because that is what "arrived" means
+ * on the wall: the card comes up when an aircraft is seen on the ground, not
+ * when it reaches the gate. The arrival has no fallback here -- revisedTime at
+ * touchdown is still an ESTIMATE of gate-in, and the caller's own on-ground
+ * observation is a better answer than a forecast. The departure does fall back
+ * to revisedTime, which after pushback is the actual gate-out: a few minutes
+ * of taxi in the duration, rather than no duration at all.
+ */
+export function parseActuals(
+  payload: unknown,
+  date: string,
+  want: RouteWant,
+  schedDepEpoch: number | null,
+): FlightActuals | null {
+  const legs = collectLegs(payload, date, want);
+  if (legs.length === 0) return null;
+  const leg = legs.find((l) => l.depEpoch === schedDepEpoch) ?? (legs.length === 1 ? legs[0]! : null);
+  if (!leg) return null;
+
+  const dep = (leg.row.departure ?? {}) as Record<string, unknown>;
+  const arr = (leg.row.arrival ?? {}) as Record<string, unknown>;
+  const arrRunway = timeOf(arr, 'runwayTime');
+  return {
+    depEpoch: epoch(timeOf(dep, 'runwayTime')?.utc) ?? epoch(timeOf(dep, 'revisedTime')?.utc),
+    arrEpoch: epoch(arrRunway?.utc),
+    arrUtcOffsetMin:
+      utcOffsetMinOf(arrRunway?.local) ?? utcOffsetMinOf(timeOf(arr, 'scheduledTime')?.local),
+  };
+}
+
+export type ActualsResult = { ok: true; actuals: FlightActuals } | { ok: false; reason: string };
+
+/** One by-number lookup, read for what actually happened. See parseActuals. */
+export async function fetchActuals(
+  number: string,
+  date: string,
+  apiKey: string,
+  want: RouteWant,
+  schedDepEpoch: number | null,
+): Promise<ActualsResult> {
+  const got = await fetchByNumber(number, date, apiKey);
+  if (!got.ok) return { ok: false, reason: got.reason };
+  const actuals = parseActuals(got.payload, date, want, schedDepEpoch);
+  return actuals ? { ok: true, actuals } : { ok: false, reason: 'leg not in the response' };
 }

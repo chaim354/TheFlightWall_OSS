@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { legRoutes, parseByNumber, resolveFlight } from '../../src/tracked/resolve';
+import { legRoutes, parseActuals, parseByNumber, resolveFlight, utcOffsetMinOf } from '../../src/tracked/resolve';
 
 const payload = [
   {
@@ -482,5 +482,81 @@ describe('choosing among legs that all depart on the requested date', () => {
     const r = parseByNumber(rotation, '2026-08-25', at('2026-08-27T12:00:00Z'))!;
     expect(r.origIata).toBe('MIA');
     expect(r.destIata).toBe('DXB');
+  });
+});
+
+describe('utcOffsetMinOf', () => {
+  it('reads the offset off an AeroDataBox local timestamp', () => {
+    expect(utcOffsetMinOf('2026-08-24 15:20-04:00')).toBe(-240);
+    expect(utcOffsetMinOf('2026-08-24 12:30+01:00')).toBe(60);
+    expect(utcOffsetMinOf('2026-08-24 22:15+05:30')).toBe(330);
+    expect(utcOffsetMinOf('2026-08-24 12:30Z')).toBe(0);
+  });
+
+  it('is null when there is no offset to read', () => {
+    expect(utcOffsetMinOf('2026-08-24 12:30')).toBeNull();
+    expect(utcOffsetMinOf(undefined)).toBeNull();
+  });
+});
+
+describe('the destination offset on a resolve', () => {
+  it('comes from the real payload\'s scheduled arrival', () => {
+    const real = JSON.parse(
+      readFileSync(new URL('../../fixtures/aerodatabox-bynumber.json', import.meta.url), 'utf8'),
+    );
+    const r = parseByNumber(real, '2026-08-24', Date.parse('2026-08-24T12:00:00Z'));
+    expect(r!.arrUtcOffsetMin).toBe(-240); // JFK, EDT
+  });
+});
+
+describe('parseActuals', () => {
+  const load = (name: string) =>
+    JSON.parse(readFileSync(new URL(`../../fixtures/${name}`, import.meta.url), 'utf8'));
+
+  it('reads runway times off the real payload of a flight that has arrived', () => {
+    // BA181 LHR-JFK, status "Arrived": runway 11:10Z out, 19:23Z (15:23 EDT) in.
+    const real = load('aerodatabox-bynumber.json');
+    const a = parseActuals(real, '2026-08-24', { origIata: 'LHR', destIata: 'JFK' },
+      Date.parse('2026-08-24T11:30:00Z') / 1000);
+    expect(a).toEqual({
+      depEpoch: Date.parse('2026-08-24T11:10:00Z') / 1000,
+      arrEpoch: Date.parse('2026-08-24T19:23:00Z') / 1000,
+      arrUtcOffsetMin: -240,
+    });
+  });
+
+  it('has no arrival for a leg that is still en route', () => {
+    // The real DL182 payload: the JFK-FCO leg is EnRoute, with a runway
+    // departure and only an estimate at the far end. An estimate is not an
+    // arrival, so the caller falls back to what it saw.
+    const real = load('aerodatabox-bynumber-multileg.json');
+    const a = parseActuals(real, '2026-08-24', { origIata: 'JFK', destIata: 'FCO' },
+      Date.parse('2026-08-24T21:20:00Z') / 1000);
+    expect(a!.depEpoch).toBe(Date.parse('2026-08-24T21:44:00Z') / 1000);
+    expect(a!.arrEpoch).toBeNull();
+    expect(a!.arrUtcOffsetMin).toBe(120);
+  });
+
+  it('picks the leg by scheduled departure, not by the clock', () => {
+    // The same route twice that day. parseByNumber's "next to depart" would
+    // hand back whichever is still to come; the one the entry followed is the
+    // one with its scheduled departure.
+    const leg = (dep: string, arrRunway: string) => ({
+      departure: { airport: { iata: 'JFK' }, scheduledTime: { utc: `2026-09-14 ${dep}Z`, local: `2026-09-14 ${dep}-04:00` } },
+      arrival: {
+        airport: { iata: 'BOS' },
+        scheduledTime: { utc: '2026-09-14 23:00Z', local: '2026-09-14 19:00-04:00' },
+        runwayTime: { utc: `2026-09-14 ${arrRunway}Z`, local: `2026-09-14 ${arrRunway}-04:00` },
+      },
+    });
+    const payload = [leg('10:00', '11:20'), leg('16:00', '17:05')];
+    const a = parseActuals(payload, '2026-09-14', { origIata: 'JFK', destIata: 'BOS' },
+      Date.parse('2026-09-14T16:00:00Z') / 1000);
+    expect(a!.arrEpoch).toBe(Date.parse('2026-09-14T17:05:00Z') / 1000);
+  });
+
+  it('is null when the leg is not in the payload', () => {
+    const real = load('aerodatabox-bynumber.json');
+    expect(parseActuals(real, '2026-08-24', { origIata: 'JFK', destIata: 'LHR' }, null)).toBeNull();
   });
 });

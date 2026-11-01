@@ -9,7 +9,7 @@ export type TrackedState =
 
 /** What the caller should DO about an entry this tick. Separate from state so
  * the state machine stays pure: it never performs the call it asks for. */
-export type TrackedAction = 'none' | 'resolve' | 'reresolve' | 'poll' | 'findhex' | 'drop';
+export type TrackedAction = 'none' | 'resolve' | 'reresolve' | 'poll' | 'findhex' | 'actuals' | 'drop';
 
 export interface LatLon {
   lat: number;
@@ -53,6 +53,28 @@ export interface ResolvedFlight {
   dest: LatLon | null;
   schedDepEpoch: number | null;
   schedArrEpoch: number | null;
+  /**
+   * The DESTINATION airport's UTC offset at the scheduled arrival, minutes --
+   * "15:20-04:00" -> -240. What the arrived card's "Arr:4:52pm" is told in,
+   * because that is the clock on the boarding pass and the arrivals board.
+   *
+   * Read off AeroDataBox's own local timestamp, like localDateOf does for the
+   * departure date, rather than from a timezone database the server does not
+   * carry. Optional so every ResolvedFlight literal that predates it still
+   * compiles; absent reads as null, and the card then has no arrival time.
+   */
+  arrUtcOffsetMin?: number | null;
+}
+
+/**
+ * What the provider says ACTUALLY happened, asked once when a flight lands.
+ * Runway times -- wheels up, wheels down -- with the departure falling back to
+ * the gate-out time when the runway one is missing. See fetchActuals.
+ */
+export interface FlightActuals {
+  depEpoch: number | null;
+  arrEpoch: number | null;
+  arrUtcOffsetMin: number | null;
 }
 
 /** Who put an entry in the store. See TrackedEntry.source. */
@@ -151,4 +173,24 @@ export interface TrackedEntry {
    * the field existed is simply due on the next tick.
    */
   lastPollAtMs?: number | null;
+  /** See ResolvedFlight.arrUtcOffsetMin. */
+  arrUtcOffsetMin?: number | null;
+  /**
+   * When an OpenSky poll saw the aircraft ON THE GROUND away from its origin --
+   * the observation that landed it. Within one POLL_INTERVAL_MS after
+   * touchdown, so it is the arrived card's fallback arrival time when the
+   * provider has no runway time. Absent when the entry landed on the clock
+   * (scheduled arrival plus grace), which observed nothing.
+   */
+  landedObsMs?: number | null;
+  /**
+   * Wheels-up and wheels-down, from the one provider call made on landing --
+   * see FlightActuals. Absent until then, and null where the provider had no
+   * value; the arrived card leaves out what it cannot say rather than filling
+   * it from the timetable.
+   */
+  actDepEpoch?: number | null;
+  actArrEpoch?: number | null;
+  /** True once that call has been made (or skipped), so it is made at most once. */
+  actualsTried?: boolean;
 }

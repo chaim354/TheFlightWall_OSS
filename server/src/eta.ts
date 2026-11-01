@@ -307,3 +307,41 @@ export function formatSpan(min: number | null): string | null {
   if (total < 60) return `${total} min`;
   return `${Math.round(total / 30) / 2} hr`;
 }
+
+/**
+ * A length of time on the arrived card, the way formatEta writes one: "48m",
+ * "5h48m", "18h05m". Whole minutes, and null for anything that is not a
+ * positive span -- a flight cannot take no time, and a negative one is two
+ * timestamps from different sources disagreeing.
+ */
+export function formatHm(min: number | null): string | null {
+  if (min === null || !Number.isFinite(min)) return null;
+  const total = Math.round(min);
+  if (total <= 0) return null;
+  if (total < 60) return `${total}m`;
+  return `${Math.floor(total / 60)}h${String(total % 60).padStart(2, '0')}m`;
+}
+
+/**
+ * Arrival against the timetable: "+30m" late, "-17m" early, "+1h05m", or
+ * "On time" to the minute. The sign carries the meaning on the panel, where
+ * there is no room for "late"; the device colours it too (see delay_min).
+ */
+export function formatDelay(min: number | null): string | null {
+  if (min === null || !Number.isFinite(min)) return null;
+  const m = Math.round(min);
+  if (m === 0) return 'On time';
+  return (m > 0 ? '+' : '-') + formatHm(Math.abs(m));
+}
+
+/**
+ * A wall-clock time at a given UTC offset, 12-hour and lowercase: "4:52pm",
+ * "12:05am". Seconds are dropped, not rounded, so the time shown and the
+ * minutes of delay beside it are read off the same minute.
+ */
+export function formatClock12(epochSec: number, utcOffsetMin: number): string {
+  const d = new Date((epochSec + utcOffsetMin * 60) * 1000);
+  const h = d.getUTCHours();
+  const m = d.getUTCMinutes();
+  return `${h % 12 || 12}:${String(m).padStart(2, '0')}${h < 12 ? 'am' : 'pm'}`;
+}

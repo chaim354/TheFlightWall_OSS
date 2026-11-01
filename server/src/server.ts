@@ -15,7 +15,7 @@ import {
 } from './airlineOverrides';
 import { searchAirlines } from './airlines';
 import { runTrackedTick } from './tracked/tick';
-import { resolveFlight } from './tracked/resolve';
+import { fetchActuals, resolveFlight } from './tracked/resolve';
 import { fetchPosition } from './tracked/opensky';
 import { runCalendarSync } from './tracked/sync';
 import { fetchIcs } from './tracked/calendar';
@@ -878,6 +878,18 @@ export function startServer(config: ServerConfig): Promise<RunningServer> {
               },
               position: (hex) => fetchPosition(hex, openSkyClientId, openSkyClientSecret),
               resolvesUsedToday,
+              // Once per landed flight, for the arrived card's runway times.
+              // The same AeroDataBox call as resolve, so the same counter.
+              actuals: async (entry) => {
+                resolvesUsedToday++;
+                return fetchActuals(
+                  entry.number,
+                  entry.date,
+                  config.aerodataboxKey,
+                  { origIata: entry.origIata, destIata: entry.destIata },
+                  entry.schedDepEpoch,
+                );
+              },
               // Live ADS-B sweep for a flight the schedule provider gave no
               // aircraft for. adsb.lol is keyless and free, so this is not
               // metered the way resolve is -- decideTracked bounds it instead,

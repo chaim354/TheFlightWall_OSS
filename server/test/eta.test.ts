@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  etaMinutes, formatEta, formatSpan,
+  etaMinutes, formatEta, formatSpan, formatHm, formatDelay, formatClock12,
   TERMINAL_NM, TERMINAL_KT, TERMINAL_MIN,
   LANDING_NM, LANDING_MAX_MIN, NOMINAL_DESCENT_FPM,
 } from '../src/eta';
@@ -361,5 +361,55 @@ describe('formatSpan', () => {
     expect(formatSpan(null)).toBeNull();
     expect(formatSpan(Number.NaN)).toBeNull();
     expect(formatSpan(Number.POSITIVE_INFINITY)).toBeNull();
+  });
+});
+
+describe('formatHm', () => {
+  it('writes minutes under an hour, then hours and two-digit minutes', () => {
+    expect(formatHm(48)).toBe('48m');
+    expect(formatHm(348)).toBe('5h48m');
+    expect(formatHm(1085)).toBe('18h05m');
+    expect(formatHm(60)).toBe('1h00m');
+  });
+
+  it('is null for a span that is not positive or not a number', () => {
+    expect(formatHm(0)).toBeNull();
+    expect(formatHm(-12)).toBeNull();
+    expect(formatHm(null)).toBeNull();
+    expect(formatHm(Number.NaN)).toBeNull();
+  });
+});
+
+describe('formatDelay', () => {
+  it('signs late and early, and says on time to the minute', () => {
+    expect(formatDelay(30)).toBe('+30m');
+    expect(formatDelay(-17)).toBe('-17m');
+    expect(formatDelay(65)).toBe('+1h05m');
+    expect(formatDelay(0)).toBe('On time');
+    expect(formatDelay(0.4)).toBe('On time');
+  });
+
+  it('is null without a delay', () => {
+    expect(formatDelay(null)).toBeNull();
+  });
+});
+
+describe('formatClock12', () => {
+  // 20:52Z on a summer day.
+  const at = Date.UTC(2026, 6, 4, 20, 52) / 1000;
+
+  it('tells the time at the given offset, 12-hour, lowercase', () => {
+    expect(formatClock12(at, -240)).toBe('4:52pm'); // EDT
+    expect(formatClock12(at, -420)).toBe('1:52pm'); // PDT
+    expect(formatClock12(at, 60)).toBe('9:52pm');
+  });
+
+  it('writes midnight and noon as 12, not 0', () => {
+    expect(formatClock12(Date.UTC(2026, 6, 4, 0, 5) / 1000, 0)).toBe('12:05am');
+    expect(formatClock12(Date.UTC(2026, 6, 4, 12, 0) / 1000, 0)).toBe('12:00pm');
+  });
+
+  it('drops the seconds rather than rounding them', () => {
+    expect(formatClock12(at + 59, -240)).toBe('4:52pm');
   });
 });
