@@ -38,6 +38,42 @@ export const DAILY_RESOLVE_CEILING = 50;
 const ORIGIN_GROUND_KM = 15;
 
 /**
+ * Last seen this close to the DESTINATION, this slow, and then silent: landed.
+ *
+ * MEASURED 2026-11-01 on AA478 LGA-MIA, the first flight the arrived card
+ * met live: OpenSky's last fix was 0ft and 150kt over Miami Springs, a mile or
+ * two short of the runway, and every poll after it came back empty. OpenSky
+ * hears little of an aircraft once it is on the ground, so the on-ground
+ * report the lifecycle waits for never came, and the flight was landed on the
+ * clock instead -- half an hour after its scheduled arrival, which is half an
+ * hour late for a card meant to go up when it lands.
+ *
+ * 8km and under 200kt is short final: about 1,400ft on a three-degree glide
+ * path, slowed for landing. Nothing cruises or holds there. The one way to be
+ * that low and slow and then vanish without landing is a go-around out of
+ * coverage, which is rare, and even then the runway time from the landing call
+ * (see the 'actuals' action) is what the card shows when the provider has it.
+ * The fix must be recent -- within two poll intervals -- so an entry that has
+ * been silent for a long time is left to the clock rather than landed on an
+ * old sighting.
+ */
+const FINAL_APPROACH_KM = 8;
+const FINAL_APPROACH_MAX_KT = 200;
+
+function lastSeenOnFinal(e: TrackedEntry, nowMs: number): boolean {
+  return (
+    e.dest !== null &&
+    e.lastLat !== null &&
+    e.lastLon !== null &&
+    e.lastPosAtMs !== null &&
+    nowMs - e.lastPosAtMs <= 2 * POLL_INTERVAL_MS &&
+    e.lastGroundspeedKt !== null &&
+    e.lastGroundspeedKt < FINAL_APPROACH_MAX_KT &&
+    haversineKm(e.lastLat, e.lastLon, e.dest.lat, e.dest.lon) <= FINAL_APPROACH_KM
+  );
+}
+
+/**
  * How often any ONE airborne entry may be polled.
  *
  * The OpenSky spend used to be paced by the tick itself, which therefore had to
@@ -388,9 +424,15 @@ export async function runTrackedTick(
           lastHeadingDeg: p.position.headingDeg,
           lastVerticalRateFpm: p.position.verticalRateFpm,
         };
+      } else if (p.ok && p.position === null && lastSeenOnFinal(updated, nowMs)) {
+        // Silent after short final: see FINAL_APPROACH_KM. Landed as of the
+        // last sighting, which is touchdown give or take a minute.
+        const landed = decideTracked(updated, nowMs, true);
+        updated = { ...updated, state: landed.state, stateAtMs: nowMs, landedObsMs: updated.lastPosAtMs };
       }
-      // p.position === null is the ocean gap: leave the entry airborne and let
-      // the serving layer dead-reckon. Not an error, and not a landing.
+      // Otherwise p.position === null is the ocean gap: leave the entry
+      // airborne and let the serving layer dead-reckon. Not an error, and not
+      // a landing.
     }
 
     // A flight that landed in this pass asks for its actual times in this

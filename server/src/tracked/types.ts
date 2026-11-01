@@ -176,11 +176,13 @@ export interface TrackedEntry {
   /** See ResolvedFlight.arrUtcOffsetMin. */
   arrUtcOffsetMin?: number | null;
   /**
-   * When an OpenSky poll saw the aircraft ON THE GROUND away from its origin --
-   * the observation that landed it. Within one POLL_INTERVAL_MS after
-   * touchdown, so it is the arrived card's fallback arrival time when the
-   * provider has no runway time. Absent when the entry landed on the clock
-   * (scheduled arrival plus grace), which observed nothing.
+   * The observation that landed it: when an OpenSky poll saw the aircraft ON
+   * THE GROUND away from its origin (within one POLL_INTERVAL_MS after
+   * touchdown), or when it was last seen on short final before going silent
+   * (see FINAL_APPROACH_KM in tick.ts; within a minute or so before). The
+   * arrived card's fallback arrival time when the provider has no runway time.
+   * Absent when the entry landed on the clock (scheduled arrival plus grace),
+   * which observed nothing.
    */
   landedObsMs?: number | null;
   /**

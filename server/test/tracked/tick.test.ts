@@ -549,3 +549,44 @@ describe('runTrackedTick: landing', () => {
     expect(e.actArrEpoch ?? null).toBeNull();
   });
 });
+
+describe('runTrackedTick: silent after short final', () => {
+  // `resolved` lands at LHR (51.47, -0.4543). The fix below is ~3km short of
+  // it at 150kt -- AA478's last sighting over Miami Springs, moved to London.
+  const now = DAY_START + 25 * 3600_000;
+  const onFinal = (over: Partial<TrackedEntry> = {}) => entry({
+    state: 'airborne', reresolved: true, ...resolved,
+    lastLat: 51.47, lastLon: -0.41, lastPosAtMs: now - 5 * 60_000,
+    lastAltFt: 0, lastGroundspeedKt: 150, lastPollAtMs: now - 5 * 60_000,
+    ...over,
+  });
+  const silent = () => vi.fn().mockResolvedValue({ ok: true, position: null });
+
+  it('REGRESSION: lands a flight last seen slow beside its destination, as of that sighting', async () => {
+    const store = memStore([onFinal()]);
+    const actualsFn = vi.fn().mockResolvedValue({ ok: false, reason: 'leg not in the response' });
+    await runTrackedTick(store, now, { resolve: vi.fn(), position: silent(), resolvesUsedToday: 0, actuals: actualsFn });
+    const e = store.current[0]!;
+    expect(e.state).toBe('landed');
+    expect(e.landedObsMs).toBe(now - 5 * 60_000);
+    expect(actualsFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not land one that was still fast', async () => {
+    const store = memStore([onFinal({ lastGroundspeedKt: 260 })]);
+    await runTrackedTick(store, now, { resolve: vi.fn(), position: silent(), resolvesUsedToday: 0 });
+    expect(store.current[0]!.state).toBe('airborne');
+  });
+
+  it('does not land one last seen far from its destination -- that is the ocean gap', async () => {
+    const store = memStore([onFinal({ lastLat: 52.1, lastLon: -30.5 })]);
+    await runTrackedTick(store, now, { resolve: vi.fn(), position: silent(), resolvesUsedToday: 0 });
+    expect(store.current[0]!.state).toBe('airborne');
+  });
+
+  it('does not land on an old sighting', async () => {
+    const store = memStore([onFinal({ lastPosAtMs: now - 25 * 60_000 })]);
+    await runTrackedTick(store, now, { resolve: vi.fn(), position: silent(), resolvesUsedToday: 0 });
+    expect(store.current[0]!.state).toBe('airborne');
+  });
+});
