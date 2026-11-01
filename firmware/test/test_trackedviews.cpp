@@ -3,6 +3,7 @@
 // Guarded like the other loose host tests under test/; see platformio.ini.
 #ifndef PIO_UNIT_TESTING
 #include "../utils/TrackedViews.h"
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -80,6 +81,52 @@ int main() {
     // The pair that has to share the wall's second row: "ETA:1h05m" (9) plus
     // a space plus "989mi flown" (11) is exactly 21.
     CHECK(S("ETA:1h05m ") .length() + flownText<S>(989, true).length() == 21);
+
+    // --- the arrived card: 20 columns inside its border at 128px ------------
+    const int A = 20;
+    // The mockup's rows, exactly.
+    CHECK(arrivedStatsLine(S("5h48m"), 2475.0, A) == "Dur:5h48m 2475mi");
+    CHECK(arrivedStatsLine(S("18h05m"), 9534.0, A) == "Dur:18h05m 9534mi");
+    {
+        S t, d;
+        arrivedTimeLine(S("4:52pm"), S("+30m"), A, t, d);
+        CHECK(t == "Arr:4:52pm");
+        CHECK(d == " +30m");
+        // The widest real row: two-digit hour, over an hour late. 18 of 20.
+        arrivedTimeLine(S("11:47pm"), S("+1h05m"), A, t, d);
+        CHECK(t + d == "Arr:11:47pm +1h05m");
+        arrivedTimeLine(S("3:03pm"), S("On time"), A, t, d);
+        CHECK(t + d == "Arr:3:03pm On time");
+    }
+    // Missing halves are left out, never shown as a bare label.
+    CHECK(arrivedStatsLine(S(""), 2475.0, A) == "2475mi");
+    CHECK(arrivedStatsLine(S("5h48m"), NAN, A) == "Dur:5h48m");
+    CHECK(arrivedStatsLine(S(""), NAN, A).empty());
+    {
+        S t, d;
+        arrivedTimeLine(S(""), S("+30m"), A, t, d);
+        CHECK(t.empty());
+        CHECK(d == "+30m"); // no leading space with nothing before it
+        arrivedTimeLine(S("4:52pm"), S(""), A, t, d);
+        CHECK(t == "Arr:4:52pm");
+        CHECK(d.empty());
+    }
+    // Narrow panels lose the label, then the delay -- never the time.
+    CHECK(arrivedStatsLine(S("5h48m"), 2475.0, 12) == "5h48m 2475mi");
+    CHECK(arrivedStatsLine(S("5h48m"), 2475.0, 10) == "Dur:5h48m");
+    {
+        S t, d;
+        arrivedTimeLine(S("4:52pm"), S("+30m"), 12, t, d);
+        CHECK(t == "Arr:4:52pm");
+        CHECK(d.empty());
+        arrivedTimeLine(S("4:52pm"), S("+30m"), 9, t, d);
+        CHECK(t == "4:52pm");
+    }
+    // Red is for late only.
+    CHECK(arrivedLate(30));
+    CHECK(!arrivedLate(-17));
+    CHECK(!arrivedLate(0));
+    CHECK(!arrivedLate(NAN));
 
     if (failures) {
         printf("%d FAILURE(S)\n", failures);

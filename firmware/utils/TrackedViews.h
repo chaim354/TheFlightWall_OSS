@@ -14,11 +14,16 @@
 // A view with nothing to say is left out rather than shown empty, and the dwell
 // is shared between the ones that remain: a card from a server too old to send
 // the place gets two 7.5s views, not two 5s views and a blank one.
+//
+// Once the flight has LANDED the server sends an arrived card instead, for half
+// an hour, and that card has exactly one view -- Arrived -- in place of all
+// three: "Dur:5h48m 2475mi" / "Arr:4:52pm +30m", inside a green border.
 enum class TrackedView : unsigned char
 {
     Normal,
     Times,
     Place,
+    Arrived,
 };
 
 static const int kMaxTrackedViews = 3;
@@ -119,4 +124,52 @@ inline Str flownText(double mi, bool withWord)
     char buf[24];
     snprintf(buf, sizeof(buf), withWord ? "%ldmi flown" : "%ldmi", (long)(mi + 0.5));
     return Str(buf);
+}
+
+// The arrived card's first row: "Dur:5h48m 2475mi". The distance carries its
+// own unit, the way "989mi flown" does, so it needs no label. Shortens for a
+// narrow panel by losing the label first, then the distance; either half may be
+// absent (no actual departure means no duration -- see serve.ts's arrivedCard).
+template <typename Str>
+inline Str arrivedStatsLine(const Str &durText, double tripMi, int maxCols)
+{
+    const bool haveTrip = tripMi == tripMi && tripMi >= 0; // not NaN
+    const Str trip = haveTrip ? flownText<Str>(tripMi, false) : Str();
+    if (durText.length() == 0)
+        return trip;
+    const Str dur = Str("Dur:") + durText;
+    if (!haveTrip)
+    {
+        const Str c[] = {dur, durText};
+        return firstThatFits(c, 2, maxCols);
+    }
+    const Str c[] = {dur + Str(" ") + trip, durText + Str(" ") + trip, dur};
+    return firstThatFits(c, 3, maxCols);
+}
+
+// The arrived card's second row, in its two parts, because they are drawn in
+// two colours: the arrival time in green, then the delay -- red when late,
+// white otherwise. `delay` comes back with its leading space, or empty when it
+// does not fit beside the time: the time is the row, the delay the detail.
+template <typename Str>
+inline void arrivedTimeLine(const Str &arrAt, const Str &delayText, int maxCols, Str &time, Str &delay)
+{
+    time = Str();
+    delay = Str();
+    if (arrAt.length())
+    {
+        const Str c[] = {Str("Arr:") + arrAt, arrAt};
+        time = firstThatFits(c, 2, maxCols);
+    }
+    if (delayText.length() == 0)
+        return;
+    const Str d = time.length() ? Str(" ") + delayText : delayText;
+    if ((int)(time.length() + d.length()) <= maxCols)
+        delay = d;
+}
+
+// Red, or the ordinary colour: late is the one reading worth a warning.
+inline bool arrivedLate(double delayMin)
+{
+    return delayMin == delayMin && delayMin > 0; // NaN is not late
 }

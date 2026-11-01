@@ -563,6 +563,13 @@ int16_t Hub75Display::fitLines(std::vector<String> &lines, int maxCols, int avai
 static inline uint16_t progressGreen() { return rgb565(0, 210, 90); }
 
 /**
+ * The arrived card's delay, when the flight came in LATE -- the one reading on
+ * the wall meant as a warning. Early and on time stay the ordinary colour.
+ * Not full 255,0,0, for the same blooming reason progressGreen is not.
+ */
+static inline uint16_t lateRed() { return rgb565(235, 45, 45); }
+
+/**
  * The UNFILLED part of the bar, which is drawn rather than left dark.
  *
  * A bar with no track is just a line whose length means nothing on its own:
@@ -705,7 +712,14 @@ void Hub75Display::displayFlightCard(const FlightInfo &f, TrackedView view)
     // view. This is the whole tracked marker now -- the white border and the
     // TRACKED label are gone -- and a pinned card with no progress value draws
     // nothing here at all. hasProgressBar() is the gate.
-    drawProgressBar(f);
+    //
+    // An ARRIVED card has no bar (the server sends no progress for it) and a
+    // 1px green border instead, in the bar's green: the journey that bar was
+    // measuring is complete. Drawn last so it closes over every layout.
+    if (view == TrackedView::Arrived)
+        _canvas->drawRect(0, 0, _matrixWidth, _matrixHeight, progressGreen());
+    else
+        drawProgressBar(f);
 }
 
 // The Times view's arrival span: the server's words ("20 min", "3.5 hr") when
@@ -719,6 +733,13 @@ static const String &arrivalText(const FlightInfo &f)
 int Hub75Display::trackedViewsFor(const FlightInfo &f, TrackedView *out) const
 {
     int n = 0;
+    // A landed flight is ONE view for its whole turn, not a rotation: it has
+    // nothing left to say about where it is or when it gets there.
+    if (f.pinned && f.arrived)
+    {
+        out[n++] = TrackedView::Arrived;
+        return n;
+    }
     out[n++] = TrackedView::Normal;
     if (!f.pinned)
         return n;
@@ -751,6 +772,19 @@ void Hub75Display::buildCardLines(const FlightInfo &f, TrackedView view, int max
         outLines.push_back(placeLabel<String>(f.over_near, maxCols));
         outLines.push_back(placeLine(f.over_place, f.over_region, maxCols));
         return;
+    case TrackedView::Arrived:
+    {
+        // One colour on these layouts; the mini card draws its own two-colour
+        // second row (see displayMiniCard).
+        const String stats = arrivedStatsLine(f.dur_text, f.trip_mi, maxCols);
+        String time, delay;
+        arrivedTimeLine(f.arr_at, f.delay_text, maxCols, time, delay);
+        if (stats.length())
+            outLines.push_back(stats);
+        if (time.length() || delay.length())
+            outLines.push_back(time + delay);
+        return;
+    }
     case TrackedView::Normal:
         break;
     }
@@ -905,6 +939,35 @@ void Hub75Display::displayMiniCard(const FlightInfo &f, TrackedView view)
     if (type.length())
         drawTextLine(tx, topY + 22, truncateToColumns(type, topCols), color);
 
+    // The arrived card's two rows: "Dur:5h48m 2475mi" / "Arr:4:52pm +30m", the
+    // time in green and the delay red when late. One pixel further in than an
+    // ordinary card's rows, because the green border takes the outermost column
+    // on each side and at x=1 the first glyph fused into it. That costs the row
+    // a column -- 20 at 128px -- which arrivedStatsLine and arrivedTimeLine are
+    // sized against.
+    if (view == TrackedView::Arrived)
+    {
+        const int16_t ax = 2;
+        const int cols = (_matrixWidth - 2 * ax) / 6;
+        const String stats = truncateToColumns(arrivedStatsLine(f.dur_text, f.trip_mi, cols), cols);
+        String time, delay;
+        arrivedTimeLine(f.arr_at, f.delay_text, cols, time, delay);
+        time = truncateToColumns(time, cols);
+        const bool second = time.length() || delay.length();
+        int16_t by = (stats.length() && second) ? 40 : 44;
+        if (stats.length())
+        {
+            drawTextLine(ax, by, stats, color);
+            by += 12;
+        }
+        if (time.length())
+            drawTextLine(ax, by, time, progressGreen());
+        if (delay.length())
+            drawTextLine((int16_t)(ax + (int)time.length() * 6), by, delay,
+                         arrivedLate(f.delay_min) ? lateRed() : color);
+        return;
+    }
+
     // Two full-width metric rows at the bottom. If a row doesn't fit, we drop the
     // unit suffixes (mph/ft/deg/...) to reclaim width rather than truncating with
     // an ellipsis — the numbers stay readable.
@@ -1013,6 +1076,8 @@ void Hub75Display::displayMiniCard(const FlightInfo &f, TrackedView view)
         row1 = placeLabel<String>(f.over_near, botCols);
         row2 = placeLine(f.over_place, f.over_region, botCols);
         break;
+    case TrackedView::Arrived:
+        break; // drawn above; never reaches here
     case TrackedView::Normal:
         row1 = buildRow1(true);
         if ((int)row1.length() > botCols)

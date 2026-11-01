@@ -425,6 +425,22 @@ String WebConfigServer::buildFlightsJson() const
                 o["overRegion"] = f.over_region;
                 o["overNear"] = f.over_near;
             }
+            // The arrived card, for the same reason: whether the wall got it
+            // is readable here without waiting at the panel for its turn.
+            if (f.arrived)
+            {
+                o["arrived"] = true;
+                if (f.arr_at.length())
+                    o["arrAt"] = f.arr_at;
+                if (f.dur_text.length())
+                    o["durText"] = f.dur_text;
+                if (renderable(f.trip_mi))
+                    o["tripMi"] = (long)f.trip_mi;
+                if (renderable(f.delay_min))
+                    o["delayMin"] = (long)f.delay_min;
+                if (f.delay_text.length())
+                    o["delayText"] = f.delay_text;
+            }
         }
     }
     String out;

@@ -218,6 +218,15 @@ bool FlightWallServerFetcher::fetchFlights(const String &baseUrl,
         info.over_region = optStr(f, "over_rgn");
         info.over_near = f["over_near"] | false;
 
+        // The arrived card's one view. Pinned cards only, and only for the
+        // half hour after one lands.
+        info.arrived = f["arrived"] | false;
+        info.dur_text = optStr(f, "dur_text");
+        info.trip_mi = optNum(f, "trip_mi");
+        info.arr_at = optStr(f, "arr_at");
+        info.delay_min = optNum(f, "delay_min");
+        info.delay_text = optStr(f, "delay_text");
+
         info.pinned = f["pin"] | false;
         // Absent means live: only the tracked path ever sets this, so an
         // ordinary area card must not be labelled an estimate by omission.

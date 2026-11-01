@@ -101,4 +101,16 @@ struct FlightInfo
     String over_place;
     String over_region;
     bool over_near = false;
+
+    // An ARRIVED card: the tracked flight is down, and for half an hour the
+    // server sends this one view of what happened in place of the three
+    // in-flight ones, drawn in a green border (see Hub75Display's
+    // TrackedView::Arrived). Server-composed like eta_text; empty / NAN for
+    // whatever the server could not say, and the row then leaves it out.
+    bool arrived = false;
+    String dur_text;        // "5h48m", wheels up to wheels down
+    double trip_mi = NAN;   // origin airport to destination, great circle
+    String arr_at;          // "4:52pm", in the destination's local time
+    double delay_min = NAN; // against the timetable, positive late
+    String delay_text;      // "+30m", "-17m", "On time"
 };
