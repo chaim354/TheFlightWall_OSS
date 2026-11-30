@@ -50,6 +50,7 @@ Run loop:
 #include "adapters/LightSensor.h"
 #include "adapters/Buttons.h"
 #include "utils/FetchCadence.h"
+#include "utils/CheckInCadence.h"
 #include "utils/IdleWhenDark.h"
 #include "utils/BrightnessLadder.h"
 #include "adapters/GeoLocator.h"
@@ -139,6 +140,10 @@ static bool g_firstFetchDone = false;
 static int g_appliedBrightness = -1;
 static std::vector<FlightInfo> g_lastFlights;
 static uint8_t g_consecutiveFailures = 0;      // drives the fetch backoff
+// Check-in bookkeeping, shared by the post-fetch check-in and the quiet timer
+// in loop(); see utils/CheckInCadence.h.
+static unsigned long g_lastCheckInAttemptMs = 0;
+static uint8_t g_checkInFailures = 0;          // drives the check-in backoff
 static unsigned long g_lastGoodFetchMs = 0;    // for the stale-data cutoff
 // Whether the previous loop pass suppressed fetching because the panel was dark.
 // Only used to detect the WAKE edge; see utils/IdleWhenDark.h.
@@ -726,6 +731,10 @@ static void fetchMissingLogos()
 // Silent when unconfigured: no token, no request.
 static void controlCheckIn()
 {
+    // Stamped first, so an unconfigured wall or a failed request still counts as
+    // an attempt and the quiet timer in loop() cannot retry in a tight loop.
+    g_lastCheckInAttemptMs = millis();
+
     if (g_settings.controlToken.length() == 0 || g_settings.serverUrl.length() == 0)
         return;
 
@@ -781,8 +790,11 @@ static void controlCheckIn()
         // unreachable must not look like the flight fetch failing, which is the
         // field a person actually reads to judge whether the wall is working.
         Serial.printf("[control] check-in failed: %s\n", o.error.c_str());
+        if (g_checkInFailures < 255)
+            g_checkInFailures++;
         return;
     }
+    g_checkInFailures = 0;
 
     if (o.settingsChanged)
         g_controlSettingsChanged = true;
@@ -859,6 +871,25 @@ static void controlCheckIn()
         delay(200);
         ESP.restart();
     }
+}
+
+// Check in when nothing else has for a while -- the fetch failing, backed off,
+// holding through an empty result, or paused because the panel is dark. The
+// post-fetch check-in in doFetchAndRender() covers a healthy wall on its own;
+// this is the floor under it. See utils/CheckInCadence.h for the gaps and the
+// outage that made it necessary.
+//
+// Not counted as an attempt while WiFi is down: there is nothing to reach, and
+// the reconnect is what should happen first.
+static void checkInIfQuiet(bool dark)
+{
+    if (WiFi.status() != WL_CONNECTED)
+        return;
+    if (!checkInDue((uint32_t)millis(), (uint32_t)g_lastCheckInAttemptMs, dark, g_checkInFailures))
+        return;
+    Serial.printf("[control] quiet for %lus%s; checking in\n",
+                  (unsigned long)((millis() - g_lastCheckInAttemptMs) / 1000UL), dark ? " (panel dark)" : "");
+    controlCheckIn();
 }
 
 // Returns true when loop() should return early because the panel is dark.
@@ -1321,6 +1352,10 @@ void loop()
 
     if (fetchSuppressedWhileDark())
     {
+        // ABOVE the return, like the radio heartbeat: a dark panel pauses the
+        // fetch, and the check-in used to ride only behind a fetch, so the
+        // wall vanished from the remote page every night.
+        checkInIfQuiet(true);
         delay(5);
         return;
     }
@@ -1349,6 +1384,10 @@ void loop()
         g_lastRenderMs = now;
         g_display.displayFlights(g_lastFlights);
     }
+
+    // After the fetch block, so a fetch that has just checked in resets the
+    // timer first and this does nothing.
+    checkInIfQuiet(false);
 
     delay(10);
 }

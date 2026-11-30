@@ -71,7 +71,9 @@ namespace ControlClient
         // talked to this very host, so the socket is already open and warm:
         // reusing it turns what used to be a second full TLS handshake per cycle
         // into a plain request. See core/ServerConnection.h for the measurement
-        // that motivated it and for why reset() exists.
+        // that motivated it and for why reset() exists. (The quiet-timer
+        // check-in from loop() finds the socket idle past its bound and
+        // handshakes fresh; it only runs when no fetch has checked in.)
         if (!http.begin(ServerConnection::client(), serverUrl + "/v1/control/checkin"))
         {
             o.error = "connect failed";

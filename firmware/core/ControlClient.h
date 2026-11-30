@@ -4,7 +4,9 @@ Purpose: Check in with the FlightWall server and apply anything queued there.
 The device cannot be reached from outside the house -- it sits behind a home NAT
 and only makes outbound connections -- so remote control rides the poll it
 already makes. One extra request per fetch cycle: report what this wall is
-doing, collect whatever a human queued, apply it.
+doing, collect whatever a human queued, apply it. When no fetch has checked in
+for a while (failing, backed off, or paused by a dark panel), loop() checks in
+on its own -- see utils/CheckInCadence.h.
 
 See docs/superpowers/specs/2026-08-25-remote-control-design.md.
 
