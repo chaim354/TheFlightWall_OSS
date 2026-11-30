@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { parseAdsbLol } from '../src/adsblol';
+import { parseAdsbLol, fetchAircraft } from '../src/adsblol';
 
 const raw = JSON.parse(readFileSync(new URL('../fixtures/adsblol-jfk.json', import.meta.url), 'utf8'));
 
@@ -122,5 +122,97 @@ describe('the "ground" sentinel governs every derived quantity', () => {
     const onGround = all.filter((a) => a.onGround);
     expect(onGround.length).toBeGreaterThan(50); // sanity on the check itself
     expect(onGround.filter((a) => a.verticalRateFpm !== null)).toEqual([]);
+  });
+});
+
+describe('parseAdsbLol reads adsb.fi too', () => {
+  // adsb.fi serves the same readsb rows under `aircraft` rather than `ac`
+  // (observed 2026-11-30: top keys now/aircraft/resultCount/ptime).
+  it('reads rows under `aircraft`', () => {
+    const out = parseAdsbLol({ aircraft: [{ hex: 'A1B2C3', flight: 'DAL1 ', lat: 40.8, lon: -73.9, alt_baro: 3000, dst: 1.2, dir: 90 }] });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ hex: 'a1b2c3', callsign: 'DAL1', altFt: 3000, distanceNm: 1.2, bearingDeg: 90 });
+  });
+});
+
+describe('fetchAircraft', () => {
+  // adsb.lol went flaky on 2026-11-30 from 14:08Z: the same request took 0.4s
+  // or 16s depending on which ingress answered, the wall's 10s read budget ran
+  // out on most /v1/flights calls (499s in the proxy log), and the wall -- whose
+  // own fallback is ALSO adsb.lol -- stopped checking in. These pin the cure:
+  // a bounded primary and a second, independent provider.
+  const row = { hex: 'abc123', flight: 'JBU1', lat: 40.8, lon: -73.97, alt_baro: 2000 };
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  /** A fetch that never answers, and rejects the way undici does when its signal aborts. */
+  const stall = (_url: string, init?: RequestInit) =>
+    new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason));
+    });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('asks adsb.lol first and leaves adsb.fi alone when it answers', async () => {
+    const fetchMock = vi.fn(async (_url: string) => json({ ac: [row] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const out = await fetchAircraft(40.8, -73.9763, 8.6);
+
+    expect(out.map((a) => a.hex)).toEqual(['abc123']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('https://api.adsb.lol/v2/lat/40.8000/lon/-73.9763/dist/9');
+  });
+
+  it('falls back to adsb.fi when adsb.lol cannot be reached', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith('https://api.adsb.lol/')) throw new TypeError('fetch failed');
+      return json({ aircraft: [row] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const out = await fetchAircraft(40.8, -73.9763, 8.6);
+
+    expect(out.map((a) => a.hex)).toEqual(['abc123']);
+    expect(String(fetchMock.mock.calls[1]![0])).toBe('https://opendata.adsb.fi/api/v2/lat/40.8000/lon/-73.9763/dist/9');
+  });
+
+  it('falls back to adsb.fi when adsb.lol answers with an error status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+      url.startsWith('https://api.adsb.lol/') ? json({}, 503) : json({ aircraft: [row] })));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    expect((await fetchAircraft(40.8, -73.9763, 8.6)).map((a) => a.hex)).toEqual(['abc123']);
+  });
+
+  it('gives up on a stalled adsb.lol at 4s, so adsb.fi still answers inside the wall\'s 10s budget', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) =>
+      url.startsWith('https://api.adsb.lol/') ? stall(url, init) : json({ aircraft: [row] }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const pending = fetchAircraft(40.8, -73.9763, 8.6);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect((await pending).map((a) => a.hex)).toEqual(['abc123']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds adsb.fi too, and names both sources when neither answers', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(stall));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const pending = fetchAircraft(40.8, -73.9763, 8.6);
+    const settled = expect(pending).rejects.toThrow(/adsb\.lol.*adsb\.fi/);
+    await vi.advanceTimersByTimeAsync(8000);
+    await settled;
   });
 });

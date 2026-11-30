@@ -1,6 +1,30 @@
 import type { Aircraft } from './types';
 
-const BASE = 'https://api.adsb.lol';
+/**
+ * Two providers of the same readsb `/v2/lat/{lat}/lon/{lon}/dist/{nm}` query,
+ * tried in order. adsb.lol is primary; adsb.fi's open-data API is the fallback
+ * and is only asked when adsb.lol fails, because it rate-limits (a 429 came
+ * back on the third request in a burst from the OVH box).
+ *
+ * Why a second provider at all: on 2026-11-30 from 14:08Z adsb.lol answered the
+ * same request in 0.4s or 16s depending on which ingress took it. The wall
+ * gives /v1/flights 10s, so most calls ended as 499s -- and the wall's own
+ * fallback is adsb.lol too, so both of its paths failed together and it stopped
+ * checking in. adsb.fi answered the same query in 0.1-0.3s throughout.
+ * (airplanes.live, the obvious third, returns 403 to unregistered clients.)
+ */
+const SOURCES = [
+  { name: 'adsb.lol', base: 'https://api.adsb.lol' },
+  { name: 'adsb.fi', base: 'https://opendata.adsb.fi/api' },
+] as const;
+
+/**
+ * Per-provider budget, covering connect, TLS, and reading the body. Two of
+ * them back to back (8s) still fit inside the wall's 10s read budget
+ * (kHttpBudgetMs in firmware/adapters/FlightWallServerFetcher.cpp), with room
+ * for the join that follows. A healthy adsb.lol answers in well under 1s.
+ */
+export const SOURCE_TIMEOUT_MS = 4000;
 
 /** adsb.lol's raw row shape. Every field is optional in practice. */
 interface RawAircraft {
@@ -43,7 +67,9 @@ const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
  * riding along in the same response.
  */
 export function parseAdsbLol(body: unknown): Aircraft[] {
-  const rows = (body as { ac?: unknown })?.ac;
+  // adsb.lol names the row array `ac`; adsb.fi names the same rows `aircraft`.
+  const b = body as { ac?: unknown; aircraft?: unknown } | null | undefined;
+  const rows = b?.ac ?? b?.aircraft;
   if (!Array.isArray(rows)) return [];
 
   const out: Aircraft[] = [];
@@ -91,12 +117,54 @@ export function parseAdsbLol(body: unknown): Aircraft[] {
   return out;
 }
 
-/** Fetch live aircraft within `radiusNm` of a point. Throws on transport failure. */
+/** One provider, bounded by SOURCE_TIMEOUT_MS end to end. Throws on any failure. */
+async function fetchFrom(base: string, path: string): Promise<Aircraft[]> {
+  // AbortController + setTimeout rather than AbortSignal.timeout(): the same
+  // thing in Node and Workers, and the test suite's fake timers can drive it.
+  const ctrl = new AbortController();
+  const timer = setTimeout(
+    () => ctrl.abort(new Error(`timed out after ${SOURCE_TIMEOUT_MS}ms`)),
+    SOURCE_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(`${base}${path}`, {
+      headers: { 'User-Agent': 'flightwall-server/1.0 (+https://github.com/)' },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    // Inside the timer on purpose: a stalled body is as fatal as a stalled handshake.
+    return parseAdsbLol(await res.json());
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * "fetch failed" alone is what undici says for every transport fault, which is
+ * all the old log line ever showed. The cause's code (ECONNRESET,
+ * UND_ERR_CONNECT_TIMEOUT, ...) is the part worth reading.
+ */
+function describeFailure(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const code = (err.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' ? `${err.message} (${code})` : err.message;
+}
+
+/**
+ * Fetch live aircraft within `radiusNm` of a point: adsb.lol, then adsb.fi.
+ * Throws only when every provider failed, naming each one's failure.
+ */
 export async function fetchAircraft(lat: number, lon: number, radiusNm: number): Promise<Aircraft[]> {
-  const url = `${BASE}/v2/lat/${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${Math.round(radiusNm)}`;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'flightwall-server/1.0 (+https://github.com/)' },
-  });
-  if (!res.ok) throw new Error(`adsb.lol ${res.status}`);
-  return parseAdsbLol(await res.json());
+  const path = `/v2/lat/${lat.toFixed(4)}/lon/${lon.toFixed(4)}/dist/${Math.round(radiusNm)}`;
+  const failures: string[] = [];
+  for (const { name, base } of SOURCES) {
+    try {
+      const aircraft = await fetchFrom(base, path);
+      if (failures.length) console.warn(`position: ${failures.join('; ')}; served by ${name}`);
+      return aircraft;
+    } catch (err) {
+      failures.push(`${name}: ${describeFailure(err)}`);
+    }
+  }
+  throw new Error(failures.join('; '));
 }
