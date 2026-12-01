@@ -51,6 +51,7 @@ Run loop:
 #include "adapters/Buttons.h"
 #include "utils/FetchCadence.h"
 #include "utils/CheckInCadence.h"
+#include "utils/ProvingWindow.h"
 #include "utils/IdleWhenDark.h"
 #include "utils/BrightnessLadder.h"
 #include "adapters/GeoLocator.h"
@@ -144,6 +145,10 @@ static uint8_t g_consecutiveFailures = 0;      // drives the fetch backoff
 // in loop(); see utils/CheckInCadence.h.
 static unsigned long g_lastCheckInAttemptMs = 0;
 static uint8_t g_checkInFailures = 0;          // drives the check-in backoff
+// True from boot until a freshly updated image proves itself (see
+// imageProved() and utils/ProvingWindow.h). Read once in setup() so loop()
+// does not read the OTA data partition on every pass.
+static bool g_imageUnproven = false;
 static unsigned long g_lastGoodFetchMs = 0;    // for the stale-data cutoff
 // Whether the previous loop pass suppressed fetching because the panel was dark.
 // Only used to detect the WAKE edge; see utils/IdleWhenDark.h.
@@ -221,6 +226,20 @@ static bool awaitWifiSta();
 static void fetchMissingLogos();
 /** Defined below; reports to the server and applies anything queued there. */
 static void controlCheckIn();
+
+/**
+ * A freshly updated image has reached the server: confirm it with the
+ * bootloader so it is not reverted. Once per boot; a no-op on a proven or
+ * cable-flashed image.
+ */
+static void imageProved(const char *how)
+{
+    if (!g_imageUnproven)
+        return;
+    g_imageUnproven = false;
+    Serial.printf("[ota] new image proved by a %s after %lus\n", how, (unsigned long)(millis() / 1000UL));
+    FirmwareUpdater::markRunningImageValid();
+}
 
 /**
  * Bring the radio up and START associating. Returns false only when there is
@@ -666,7 +685,7 @@ static void doFetchAndRender()
     // to the previous image on the next restart, with no cable involved.
     //
     // A no-op on a cable-flashed build, which is not pending anything.
-    FirmwareUpdater::markRunningImageValid();
+    imageProved("fetch");
 
     fetchMissingLogos();
     controlCheckIn();
@@ -743,6 +762,9 @@ static void controlCheckIn()
     // device identically rather than approximately.
     JsonDocument doc;
     doc["fwVersion"] = FirmwareUpdater::runningVersion();
+    // As this check-in left: a successful one proves the image, so the NEXT
+    // report is the first to read false. Lets an update be confirmed from afar.
+    doc["fwPendingVerify"] = g_imageUnproven;
     doc["ip"] = WiFi.localIP().toString();
     doc["rssi"] = WiFi.RSSI();
     doc["flightCount"] = (int)g_lastFlights.size();
@@ -795,6 +817,10 @@ static void controlCheckIn()
         return;
     }
     g_checkInFailures = 0;
+
+    // Reaching the server proves a new image -- BEFORE acting on what came
+    // back, so a queued restart is not mistaken for the image failing.
+    imageProved("check-in");
 
     if (o.settingsChanged)
         g_controlSettingsChanged = true;
@@ -1025,6 +1051,13 @@ void setup()
     Serial.printf("[boot] reset reason: %s\n", resetReasonText());
     g_web.setResetReason(resetReasonText());
 
+    // An over-the-air image boots on probation and must reach the server
+    // before its deadline in loop(); see utils/ProvingWindow.h.
+    g_imageUnproven = FirmwareUpdater::awaitingValidation();
+    if (g_imageUnproven)
+        Serial.printf("[boot] new image %s on probation; must reach the server or roll back\n",
+                      FirmwareUpdater::runningVersion());
+
     // [boot] Confirm PSRAM initialized: 0/false on the plain ESP32; ~8MB on the S3
     // N16R8. A 0 here on the S3 means memory_type is wrong -> the TLS-in-PSRAM fix
     // won't apply (and the chip may boot-loop). This is the migration's go/no-go check.
@@ -1225,6 +1258,16 @@ void loop()
     }
 
     g_web.setPanelState(g_appliedBrightness, g_panelOff, g_manualBrightness);
+
+    // A new image that has not reached the server in time goes back to the
+    // previous one. ABOVE the setup-AP branch, whose own retry waits ten
+    // minutes: an unproven image stuck there is the case this is for.
+    if (unprovenImageExpired(g_imageUnproven, g_apMode, (uint32_t)nowMs))
+    {
+        flushSettingsIfDirty();
+        FirmwareUpdater::rollBack(); // returns only when there is nothing to go back to
+        g_imageUnproven = false;
+    }
 
     // Self-heal: in STA mode, if WiFi stays down for >60s (auto-reconnect failed,
     // e.g. the password changed), reboot. On restart it re-tries the network and

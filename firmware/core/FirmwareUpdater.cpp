@@ -10,6 +10,21 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
 
+// KEEP A NEW IMAGE ON PROBATION. Arduino's initArduino()
+// (cores/esp32/esp32-hal-misc.c in arduino-esp32 2.0.17) runs before setup()
+// and, unless this returns true, marks any image the bootloader booted as
+// PENDING_VERIFY valid on the spot -- so every update was approved the moment
+// it started, markRunningImageValid() had nothing left to mark, and a new image
+// that could not get online was never reverted. The core declares this weak
+// and in C, hence extern "C": a C++ definition would not replace it.
+//
+// Returning true leaves the verdict to markRunningImageValid() and rollBack(),
+// driven by main.cpp (utils/ProvingWindow.h).
+extern "C" bool verifyRollbackLater()
+{
+    return true;
+}
+
 #ifndef FW_VERSION
 #define FW_VERSION "unknown"
 #endif
@@ -139,6 +154,19 @@ namespace FirmwareUpdater
             Serial.println("[ota] running image marked valid; rollback cancelled");
         else
             Serial.println("[ota] could not mark the image valid -- it will roll back");
+    }
+
+    void rollBack()
+    {
+        Serial.println("[ota] new image never proved itself; restarting into the previous one");
+        delay(100); // let the line out
+        // Marks this image INVALID and restarts; the bootloader then boots the
+        // other slot. Returns only if there is no valid image to go back to.
+        const esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+        // Nothing to go back to: this image is all there is, so keep it rather
+        // than restarting into the same thing on every deadline.
+        Serial.printf("[ota] rollback not possible (%s); keeping this image\n", esp_err_to_name(err));
+        markRunningImageValid();
     }
 
     const char *buildTarget()
